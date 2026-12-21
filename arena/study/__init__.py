@@ -23,12 +23,16 @@
 from __future__ import annotations
 
 from .problems import BUILTIN_PROBLEMS, get_problem, list_problems
+from .library import ProblemLibrary
 from .quiz import QuizError, QuizSession, StudyManager, parse_problem
+from .sgf import parse_sgf_problems
 
 __all__ = [
     "BUILTIN_PROBLEMS",
     "list_problems",
     "get_problem",
+    "ProblemLibrary",
+    "parse_sgf_problems",
     "parse_problem",
     "QuizError",
     "QuizSession",

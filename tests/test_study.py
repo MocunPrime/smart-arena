@@ -1,4 +1,6 @@
 """死活题改卷测试：题库 / 会话判定 / 连续做对 / 弃权记录 / HTTP 接口。"""
+import copy
+import http.client
 import json
 import os
 import sys
@@ -6,13 +8,15 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from arena.model import Color, GameType, MoveResult  # noqa: E402
 from arena.play import RoomManager  # noqa: E402
-from arena.study import (BUILTIN_PROBLEMS, QuizError, QuizSession,  # noqa: E402
-                         StudyManager, get_problem, list_problems, parse_problem)
+from arena.study import (BUILTIN_PROBLEMS, ProblemLibrary, QuizError,  # noqa: E402
+                         QuizSession, StudyManager, get_problem, list_problems,
+                         parse_problem, parse_sgf_problems)
 from arena.tournament import Tournament  # noqa: E402
 from arena.venue.server import VenueServer  # noqa: E402
 
@@ -47,6 +51,96 @@ class ProblemBankTest(unittest.TestCase):
         with self.assertRaises(QuizError):     # target 越界
             parse_problem({"id": "x", "board": ["..", ".."], "solver": "BLACK",
                            "target": [5, 5], "lines": [[["B", 0, 0]]]})
+
+
+def _editable_problem(pid=""):
+    return {
+        "id": pid,
+        "name": "编辑测试题",
+        "difficulty": "测试",
+        "size": 5,
+        "board": [".....", ".....", ".....", ".....", "....."],
+        "solver": "BLACK",
+        "target": None,
+        "goal": "solve",
+        "hint": "提示",
+        "lines": [[["B", 1, 1], ["W", 2, 2], ["B", 3, 3]]],
+    }
+
+
+class ProblemLibraryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.library = ProblemLibrary(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_custom_problem_persists_after_reload(self):
+        saved = self.library.save_problem(_editable_problem())
+        self.assertTrue(saved["id"].startswith("custom-"))
+        self.assertEqual(saved["source"], "custom")
+
+        reloaded = ProblemLibrary(self.tmp.name)
+        full = reloaded.get_problem(saved["id"], full=True)
+        self.assertIsNotNone(full)
+        self.assertEqual(full["name"], "编辑测试题")
+        self.assertEqual(full["lines"], [[["B", 1, 1], ["W", 2, 2], ["B", 3, 3]]])
+        self.assertTrue(reloaded.store_file.is_file())
+
+    def test_builtin_override_and_restore(self):
+        pid = BUILTIN_PROBLEMS[0]["id"]
+        original = get_problem(pid)
+        edited = copy.deepcopy(original)
+        edited["name"] = original["name"] + "（修改）"
+        saved = self.library.save_problem(edited)
+
+        self.assertEqual(saved["id"], pid)
+        self.assertTrue(saved["overridden"])
+        override = self.library.get_problem(pid, full=True)
+        self.assertEqual(override["name"], edited["name"])
+
+        result = self.library.delete_problem(pid)
+        self.assertTrue(result["restored_builtin"])
+        restored = self.library.get_problem(pid, full=True)
+        self.assertEqual(restored["name"], original["name"])
+
+    def test_json_import_deduplicates_and_rejects_invalid(self):
+        raw = _editable_problem("import-one")
+        content = json.dumps([raw], ensure_ascii=False)
+        first = self.library.import_content(content, fmt="json", name="测试集")
+        self.assertEqual(first["imported"], 1)
+        self.assertEqual(first["skipped"], 0)
+
+        second = self.library.import_content(content, fmt="json", name="测试集")
+        self.assertEqual(second["imported"], 0)
+        self.assertEqual(second["skipped"], 1)
+        self.assertEqual(len(self.library.list_problems()), len(BUILTIN_PROBLEMS) + 1)
+
+        bad = copy.deepcopy(raw)
+        bad["id"] = "bad-board"
+        bad["board"] = ["Z...."] * 5
+        with self.assertRaises(QuizError):
+            self.library.import_content(json.dumps([bad]), fmt="json")
+
+    def test_sgf_setup_branches_and_pl(self):
+        sgf = """(;GM[1]FF[4]SZ[5]GN[Branch]PL[B]AB[aa][ba][ab]AW[bb]C[hint]
+          (;B[cc];W[dd](;B[de])(;B[ce]))
+        )"""
+        problems = parse_sgf_problems(sgf, name="分支题")
+        self.assertEqual(len(problems), 1)
+        prob = problems[0]
+        self.assertEqual(prob["solver"], "BLACK")
+        self.assertEqual(prob["board"][0], "XX...")
+        self.assertEqual(prob["board"][1], "XO...")
+        self.assertEqual(prob["goal"], "solve")
+        self.assertIsNone(prob["target"])
+        self.assertEqual(len(prob["lines"]), 2)
+        self.assertTrue(all(line[0][0] == "B" for line in prob["lines"]))
+
+        imported = self.library.import_content(sgf, fmt="sgf", name="分支题")
+        self.assertEqual(imported["imported"], 1)
+        self.assertTrue(imported["problems"][0]["id"].startswith("sgf-"))
 
 
 class QuizSessionTest(unittest.TestCase):
@@ -129,6 +223,22 @@ class QuizSessionTest(unittest.TestCase):
             s.play(first[1], first[2])
 
 
+    def test_sgf_style_problem_without_target_finishes_at_leaf(self):
+        prob = {
+            "id": "sgf-no-target", "name": "????", "difficulty": "测试",
+            "size": 5, "board": ["....."] * 5, "solver": "BLACK",
+            "target": None, "goal": "solve", "hint": "",
+            "lines": [[["B", 1, 1], ["W", 2, 2], ["B", 3, 3]]],
+        }
+        session = QuizSession(problem=prob)
+        first = session.play(1, 1)
+        self.assertFalse(first["finished"])
+        final = session.play(3, 3)
+        self.assertTrue(final["finished"])
+        self.assertTrue(final["solved"])
+        self.assertEqual(final["streak"], 2)
+
+
 class StudyManagerTest(unittest.TestCase):
     def test_start_move_reset(self):
         mgr = StudyManager()
@@ -190,9 +300,11 @@ class PassLogTest(unittest.TestCase):
 class StudyHttpTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.tmp = TemporaryDirectory()
         cls.t = Tournament()
         cls.venue = VenueServer(cls.t, host="127.0.0.1", port=0,
-                                advertised_host="127.0.0.1")
+                                advertised_host="127.0.0.1",
+                                study_dir=cls.tmp.name)
         cls.venue.build()
         cls.thr = threading.Thread(target=cls.venue.httpd.serve_forever, daemon=True)
         cls.thr.start()
@@ -201,6 +313,7 @@ class StudyHttpTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.venue.shutdown()
+        cls.tmp.cleanup()
 
     def _get(self, path, allow_error=False):
         try:
@@ -232,6 +345,63 @@ class StudyHttpTest(unittest.TestCase):
         probs = json.loads(body)["problems"]
         self.assertTrue(probs)
         self.assertNotIn("lines", probs[0])
+
+    def test_editor_page_and_problem_detail(self):
+        st, body = self._get("/study/editor")
+        self.assertEqual(st, 200)
+        self.assertIn(b"study_editor.js", body)
+
+        pid = BUILTIN_PROBLEMS[0]["id"]
+        st, body = self._get("/api/study/problem?id=" + pid)
+        self.assertEqual(st, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["problem"]["id"], pid)
+        self.assertIn("lines", payload["problem"])
+
+    def test_save_delete_custom_problem_over_http(self):
+        pid = "http-custom-editor"
+        raw = _editable_problem(pid)
+        st, saved = self._post("/api/study/problems/save", {"problem": raw})
+        self.assertEqual(st, 200)
+        self.assertEqual(saved["problem"]["id"], pid)
+        self.assertEqual(saved["problem"]["source"], "custom")
+
+        st, body = self._get("/api/study/problem?id=" + pid)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["problem"]["name"], "编辑测试题")
+
+        st, result = self._post("/api/study/problems/delete", {"id": pid})
+        self.assertEqual(st, 200)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["restored_builtin"])
+        st, _body = self._get("/api/study/problem?id=" + pid, allow_error=True)
+        self.assertEqual(st, 404)
+
+    def test_import_sgf_over_http(self):
+        sgf = """(;GM[1]FF[4]SZ[4]GN[HTTP]PL[W]AB[aa][ab]AW[bb]
+          (;W[cc];B[dd];W[cd])
+        )"""
+        st, result = self._post("/api/study/import", {
+            "content": sgf, "format": "sgf", "name": "HTTP 测试",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(result["imported"], 1)
+        self.assertTrue(result["problems"][0]["id"].startswith("sgf-"))
+
+    def test_oversized_post_is_rejected_before_body_read(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.venue.port, timeout=5)
+        try:
+            conn.putrequest("POST", "/api/study/import")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(4 * 1024 * 1024))
+            conn.endheaders()
+            response = conn.getresponse()
+            self.assertEqual(response.status, 413)
+            payload = json.loads(response.read().decode("utf-8"))
+            self.assertIn("error", payload)
+        finally:
+            conn.close()
+
 
     def test_study_flow(self):
         st, body = self._get("/api/study/problems")

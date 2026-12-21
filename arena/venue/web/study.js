@@ -8,6 +8,7 @@ function pct(x){ return (x === null || x === undefined)
   ? '--' : (Math.round(x * 1000) / 10).toFixed(1) + '%'; }
 function colorCn(c){ return c === 'BLACK' ? '黑' : (c === 'WHITE' ? '白' : '-'); }
 function coordStr(c, size){ return COL[c[0]] + (size - c[1]); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
 
 let problems = [];       // 题库（不含解答）
 let current = null;      // 当前做题会话视图
@@ -18,23 +19,37 @@ async function getJson(url){
 }
 
 async function loadProblems(){
+  const prevProblem = el('f-problem').value;
+  const prevDiff = el('f-difficulty').value;
   const d = await getJson('/api/study/problems');
   problems = (d && d.problems) || [];
   const diffSel = el('f-difficulty');
   const diffs = [];
   problems.forEach(p => { if(p.difficulty && !diffs.includes(p.difficulty)) diffs.push(p.difficulty); });
   diffSel.innerHTML = '<option value="">全部难度</option>' +
-    diffs.map(x => '<option value="' + x + '">' + x + '</option>').join('');
+    diffs.map(x => '<option value="' + esc(x) + '">' + esc(x) + '</option>').join('');
+  if(diffs.includes(prevDiff)) diffSel.value = prevDiff;
   fillProblemOptions();
+  if(problems.some(p => p.id === prevProblem)) el('f-problem').value = prevProblem;
+  refreshEditLink();
+  if(d.load_error) toast(d.load_error, 'bad');
 }
 
 function fillProblemOptions(){
   const diff = el('f-difficulty').value;
   const list = problems.filter(p => !diff || p.difficulty === diff);
-  el('f-problem').innerHTML = list.map(p =>
-    '<option value="' + p.id + '">' + p.difficulty + ' · ' + p.name +
-    '（' + p.mo_count + ' 手）</option>').join('');
+  el('f-problem').innerHTML = list.map(p => {
+    const origin = p.source === 'custom' ? (p.overridden ? ' · 自定义覆盖' : ' · 自定义') : '';
+    return '<option value="' + esc(p.id) + '">' + esc(p.difficulty) + ' · ' + esc(p.name) +
+      '（' + p.mo_count + ' 手' + origin + '）</option>';
+  }).join('');
   hint('pick-hint', list.length ? ('共 ' + list.length + ' 道题可选。') : '该难度暂无题目。');
+  refreshEditLink();
+}
+
+function refreshEditLink(){
+  const id = el('f-problem').value;
+  el('editbtn').href = '/study/editor' + (id ? '?id=' + encodeURIComponent(id) : '');
 }
 
 // ---------------------------------------------------------------- 棋盘
@@ -118,6 +133,7 @@ function render(v){
   current = v;
   el('difficulty').textContent = v.difficulty;
   document.title = v.name + ' · 死活题改卷';
+  el('editbtn').href = '/study/editor?id=' + encodeURIComponent(v.id);
   el('s-name').textContent = v.difficulty + ' · ' + v.name;
   el('s-streak').textContent = v.streak + ' / ' + v.streak_needed;
   el('s-winrate').textContent = pct(v.last_winrate);
@@ -226,6 +242,31 @@ el('overlay').addEventListener('click', (e) => {
   if(e.target === el('overlay')) el('overlay').classList.remove('show');
 });
 el('f-difficulty').onchange = fillProblemOptions;
+el('f-problem').onchange = refreshEditLink;
+
+el('import-btn').onclick = async () => {
+  const file = el('import-file').files[0];
+  if(!file){ toast('请先选择题集文件', 'bad'); return; }
+  if(file.size > 2 * 1024 * 1024){ toast('文件超过 2 MB', 'bad'); return; }
+  const btn = el('import-btn');
+  btn.disabled = true;
+  try {
+    const text = await file.text();
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const fmt = ext === 'sgf' ? 'sgf' : (ext === 'json' ? 'json' : '');
+    const d = await post('/api/study/import', {
+      content: text, format: fmt, name: el('import-name').value.trim()
+    });
+    if(d.error){ toast('导入失败：' + d.error, 'bad'); return; }
+    await loadProblems();
+    const extra = d.skipped ? ('，跳过 ' + d.skipped + ' 道') : '';
+    hint('import-hint', '导入完成：新增 ' + d.imported + ' 道' + extra + '。', d.imported ? 'ok' : 'bad');
+    if(d.errors && d.errors.length) toast(d.errors[0], 'bad');
+    else toast('题集导入完成', 'ok');
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 // ---------------------------------------------------------------- 启动
 loadProblems();

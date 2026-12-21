@@ -15,62 +15,11 @@ from typing import Dict, List, Optional, Tuple
 
 from ..model import Color, MoveResult
 from ..rules.go import GoRules
-from .problems import _solver_move_count, get_problem, list_problems
+from .library import ProblemLibrary
+from .schema import QuizError, parse_problem, solver_move_count
 
 BLACK, WHITE = Color.BLACK, Color.WHITE
 COLOR_CHAR = {"B": BLACK, "W": WHITE}
-
-
-class QuizError(Exception):
-    """做题操作错误：题号不存在、坐标非法、已结束等。"""
-
-
-def parse_problem(raw: dict) -> dict:
-    """校验并规范化一道题（供内置题库与外部导入共用）。"""
-    if not isinstance(raw, dict):
-        raise QuizError("题目格式错误：应为对象")
-    for key in ("id", "board", "solver", "target"):
-        if key not in raw:
-            raise QuizError(f"题目缺少字段：{key}")
-    size = int(raw.get("size") or len(raw["board"]))
-    board = [str(row) for row in raw["board"]]
-    if len(board) != size or any(len(row) != size for row in board):
-        raise QuizError("棋盘尺寸与 size 不一致")
-    if set("".join(board)) - set("XO."):
-        raise QuizError("棋盘只允许 X / O / . 三种字符")
-    solver = str(raw["solver"]).upper()
-    if solver not in ("BLACK", "B", "WHITE", "W"):
-        raise QuizError("solver 只能是 BLACK / WHITE")
-    solver = "BLACK" if solver.startswith("B") else "WHITE"
-    tx, ty = raw["target"]
-    if not (0 <= int(tx) < size and 0 <= int(ty) < size):
-        raise QuizError("target 越界")
-    lines = []
-    for line in raw.get("lines", []):
-        norm = []
-        for ply in line:
-            color, x, y = ply
-            c = str(color).upper()
-            if c not in ("B", "W", "BLACK", "WHITE"):
-                raise QuizError("解答线颜色只能是 B / W")
-            norm.append([("B" if c.startswith("B") else "W"), int(x), int(y)])
-        if norm:
-            lines.append(norm)
-    if not lines:
-        raise QuizError("题目至少需要一条参考解答线")
-    prob = {
-        "id": str(raw["id"]),
-        "name": str(raw.get("name") or raw["id"]),
-        "difficulty": str(raw.get("difficulty") or "未分级"),
-        "size": size,
-        "board": board,
-        "solver": solver,
-        "target": [int(tx), int(ty)],
-        "goal": str(raw.get("goal") or "capture"),
-        "hint": str(raw.get("hint") or ""),
-        "lines": lines,
-    }
-    return prob
 
 
 class _Trie:
@@ -113,9 +62,10 @@ class QuizSession:
     def __post_init__(self) -> None:
         self.problem = parse_problem(self.problem)
         if not self.streak_needed:
-            self.streak_needed = _solver_move_count(self.problem)
+            self.streak_needed = solver_move_count(self.problem)
         self._solver = BLACK if self.problem["solver"] == "BLACK" else WHITE
-        self._target = tuple(self.problem["target"])
+        self._target = (tuple(self.problem["target"])
+                        if self.problem.get("target") else None)
         self.reset()
 
     # ------------------------------------------------------------------ 基本
@@ -129,6 +79,8 @@ class QuizSession:
 
     @property
     def captured(self) -> bool:
+        if self._target is None:
+            return False
         return self._rules.get(self._target[0], self._target[1]) is Color.EMPTY
 
     def reset(self) -> None:
@@ -184,14 +136,19 @@ class QuizSession:
                              "correct": True})
         self.message = f"好手！胜率 {self.last_winrate:.0%}，已连续走对 {self.streak} 手。"
         self._auto_reply()
-        if self.captured:
+        complete = self.captured or (self._target is None and not self._node.children)
+        if complete:
             self.finished = True
             if self.streak >= self.streak_needed:
                 self.solved = True
-                self.message = (f"做对了！连续 {self.streak} 手胜率都在 "
-                                f"{self.threshold:.0%} 以上，白棋被提。")
+                if self._target is not None:
+                    self.message = (f"做对了！连续 {self.streak} 手胜率都在 "
+                                    f"{self.threshold:.0%} 以上，目标棋被提。")
+                else:
+                    self.message = (f"做对了！已走完参考变化，连续 {self.streak} 手"
+                                    f"胜率都在 {self.threshold:.0%} 以上。")
             else:
-                self.message = "白棋已提，但仍需按正解走完关键手。"
+                self.message = "参考变化已走完，但仍需完成本题要求的关键手数。"
         return self.to_dict()
 
     def _wrong(self, x: int, y: int, note: str = "", place: bool = False) -> dict:
@@ -268,7 +225,7 @@ class QuizSession:
             "board": self._board_ints(),
             "to_play": self._rules.to_play.name,
             "solver": self._solver.name,
-            "target": list(self._target),
+            "target": list(self._target) if self._target is not None else None,
             "board_rows": list(self.problem["board"]),
             "hint": self.problem["hint"],
             "last_move": self._rules.last_move.to_dict() if self._rules.last_move else None,
@@ -294,18 +251,33 @@ class QuizSession:
 class StudyManager:
     """做题会话管理（供 HTTP 层使用）。"""
 
-    def __init__(self, max_sessions: int = 200, evaluator=None):
+    def __init__(self, max_sessions: int = 200, evaluator=None,
+                 library: Optional[ProblemLibrary] = None):
         self._sessions: Dict[str, QuizSession] = {}
         self._lock = threading.Lock()
         self._max = max_sessions
         self._evaluator = evaluator
+        self.library = library or ProblemLibrary()
 
     def list_problems(self) -> dict:
-        return {"problems": list_problems()}
+        return {"problems": self.library.list_problems()}
+
+    def get_problem_full(self, pid: str) -> dict:
+        return self.library.get_problem(pid, full=True)
+
+    def save_problem(self, raw: dict) -> dict:
+        return self.library.save_problem(raw)
+
+    def delete_problem(self, pid: str) -> dict:
+        return self.library.delete_problem(pid)
+
+    def import_problems(self, content: str, fmt: str = "json",
+                        name: str = "") -> dict:
+        return self.library.import_content(content, fmt=fmt, name=name)
 
     def start(self, pid: str, streak_needed: Optional[int] = None,
               threshold: float = 0.90) -> QuizSession:
-        prob = get_problem(pid)
+        prob = self.library.get_problem(pid, full=True)
         if prob is None:
             raise QuizError("没有这道题")
         with self._lock:

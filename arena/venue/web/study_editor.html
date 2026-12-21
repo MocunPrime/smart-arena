@@ -1,0 +1,109 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>死活题题库编辑 · 线上对弈</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>死活题题库编辑</h1>
+    <div class="sub">
+      <a href="/" class="back">← 首页</a>
+      <a href="/study" class="back">死活题改卷</a>
+      <a href="/play" class="back">对弈大厅</a>
+      <span class="badge" id="source-badge">新题</span>
+    </div>
+  </header>
+  <main>
+    <section class="panel">
+      <div class="panel-title">题库文件 <span class="muted" id="store-file">--</span></div>
+      <div class="editor-topline">
+        <select id="problem-list"></select>
+        <button id="new-btn">新建题目</button>
+        <button id="delete-btn" class="danger">删除 / 恢复内置</button>
+        <button id="save-btn" class="primary">保存题目</button>
+      </div>
+      <div class="hintbar" id="edit-hint">选择已有题编辑，或新建一道题。编辑内置题会保存为同 ID 的覆盖版本。</div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-title">题目信息</div>
+      <div class="form editorform">
+        <label>题目 ID
+          <input id="e-id" type="text" maxlength="80" placeholder="留空则自动生成">
+        </label>
+        <label>题目名称
+          <input id="e-name" type="text" maxlength="120" placeholder="例如：角上紧气">
+        </label>
+        <label>难度
+          <input id="e-difficulty" type="text" maxlength="40" list="difficulty-list" placeholder="入门 / 初级 / 中级 / 高级">
+          <datalist id="difficulty-list">
+            <option value="入门"><option value="初级"><option value="中级"><option value="高级"><option value="导入">
+          </datalist>
+        </label>
+        <label>做题方
+          <select id="e-solver">
+            <option value="BLACK">黑方</option>
+            <option value="WHITE">白方</option>
+          </select>
+        </label>
+        <label>棋盘尺寸
+          <input id="e-size" type="number" min="2" max="25" step="1" value="9">
+        </label>
+        <label>目标类型
+          <input id="e-goal" type="text" maxlength="40" value="capture" placeholder="capture / solve / live / kill">
+        </label>
+        <label>目标点
+          <input id="e-target" type="text" readonly placeholder="未设置（可选）">
+        </label>
+        <label>来源
+          <input id="e-source" type="text" maxlength="120" readonly placeholder="手工编辑">
+        </label>
+        <label class="widefield">提示
+          <input id="e-hint" type="text" maxlength="2000" placeholder="给做题者的提示">
+        </label>
+      </div>
+    </section>
+
+    <div class="editor-layout">
+      <div class="boardwrap">
+        <canvas id="editor-board" width="560" height="560"></canvas>
+        <div class="boardfoot" id="edit-boardfoot">选择编辑工具后点击棋盘。</div>
+      </div>
+
+      <section class="panel editor-side">
+        <div class="panel-title">编辑工具 <span class="muted">局面与解答分开录入</span></div>
+        <div class="toolgrid">
+          <button class="toolbtn" data-tool="black">● 黑子 X</button>
+          <button class="toolbtn" data-tool="white">○ 白子 O</button>
+          <button class="toolbtn" data-tool="erase">× 擦除</button>
+          <button class="toolbtn" data-tool="target">◎ 目标点</button>
+          <button class="toolbtn tool-solution" data-tool="solution">▶ 解答落子</button>
+        </div>
+
+        <div class="panel-title line-title">参考变化 <span class="muted" id="line-count">0 / 0</span></div>
+        <select id="line-list"></select>
+        <div class="toolbar compact">
+          <button id="line-new">新变化</button>
+          <button id="line-copy">复制当前</button>
+          <button id="line-undo">撤销一手</button>
+          <button id="line-clear">清空当前</button>
+          <button id="line-delete" class="danger">删除变化</button>
+        </div>
+        <div class="hintbar" id="line-hint">每题至少需要一条非空解答变化。黑白按做题方开始交替录入。</div>
+
+        <div class="panel-title line-title">当前变化</div>
+        <div class="moveline" id="moveline">暂无落子</div>
+
+        <div class="toolbar editor-save">
+          <button id="save-btn2" class="primary">保存题目</button>
+        </div>
+      </section>
+    </div>
+  </main>
+  <div class="toast" id="toast"></div>
+  <script src="/static/study_editor.js"></script>
+</body>
+</html>

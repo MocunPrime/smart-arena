@@ -53,7 +53,7 @@ from ..ai import HeuristicEvaluator, make_evaluator
 from ..referee import TimeControl
 from ..play import (PlayError, RoomManager, build_replay, close_reason_text,
                     evaluate_replay, parse_color)
-from ..study import QuizError, StudyManager
+from ..study import ProblemLibrary, QuizError, StudyManager
 from ..tournament import EventBus, Tournament
 from .qr import qr_png_data_uri, qr_svg
 
@@ -76,6 +76,8 @@ WEB_DIR = _web_dir()
 # 关闭（代码与页面全部保留，等 ISSUE-004 验收后把下面一行改成 True 即可恢复）。
 # ---------------------------------------------------------------------------
 VENUE_ENABLED = False          # <- 待 docs/OPEN-ISSUES.md ISSUE-004 完成后置为 True
+
+MAX_POST_BYTES = 3 * 1024 * 1024  # 比 2 MB 题库上限留出 JSON 包装余量
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -127,7 +129,8 @@ class VenueServer:
                  records_dir: Optional[str] = None,
                  engine_path: Optional[str] = None,
                  evaluator=None,
-                 time_control: Optional[TimeControl] = None):
+                 time_control: Optional[TimeControl] = None,
+                 study_dir: Optional[str] = None):
         self.tournament = tournament
         self.bus: EventBus = tournament.bus
         room_kwargs = {}
@@ -147,7 +150,8 @@ class VenueServer:
             self.evaluator = make_evaluator(engine_path)
         else:
             self.evaluator = HeuristicEvaluator()
-        self.study = StudyManager(evaluator=self.evaluator)   # 死活题改卷会话
+        self.study = StudyManager(evaluator=self.evaluator,
+                                  library=ProblemLibrary(store_dir=study_dir))   # 死活题改卷
         self._eval_cache: dict = {}                  # 棋谱名 -> {source,total,points}
         self._eval_lock = threading.Lock()
         self.host = host
@@ -268,8 +272,15 @@ def _make_handler(venue: "VenueServer"):
             # -------------------------------------------------- 死活题改卷
             if path == "/study":
                 return self._file("study.html")
+            if path == "/study/editor":
+                return self._file("study_editor.html")
             if path == "/api/study/problems":
-                return self._json(venue.study.list_problems())
+                result = venue.study.list_problems()
+                result["store_file"] = str(venue.study.library.store_file)
+                result["load_error"] = venue.study.library.last_error
+                return self._json(result)
+            if path == "/api/study/problem":
+                return self._api_study_problem(qs)
             if path.startswith("/api/study/"):
                 return self._api_study_view(path)
             if path in ("/", "/index.html"):
@@ -315,7 +326,16 @@ def _make_handler(venue: "VenueServer"):
 
         # ---------------------------------------------------------- POST
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", 0) or 0)
+            try:
+                length = int(self.headers.get("Content-Length", 0) or 0)
+            except (TypeError, ValueError):
+                return self._json({"error": "invalid content-length"}, 400)
+            if length < 0:
+                return self._json({"error": "invalid content-length"}, 400)
+            if length > MAX_POST_BYTES:
+                return self._json({
+                    "error": f"请求体过大（最大 {MAX_POST_BYTES // (1024 * 1024)} MB）"
+                }, 413)
             raw = self.rfile.read(length) if length else b"{}"
             try:
                 data = json.loads(raw.decode("utf-8") or "{}")
@@ -326,6 +346,12 @@ def _make_handler(venue: "VenueServer"):
                 return self._api_room_create(data)
             if path.startswith("/api/room/"):
                 return self._api_room_action(path, data)
+            if path == "/api/study/problems/save":
+                return self._api_study_save(data)
+            if path == "/api/study/problems/delete":
+                return self._api_study_delete(data)
+            if path == "/api/study/import":
+                return self._api_study_import(data)
             if path == "/api/study/start":
                 return self._api_study_start(data)
             if path.startswith("/api/study/"):
@@ -540,6 +566,54 @@ def _make_handler(venue: "VenueServer"):
             return self._json(result)
 
         # ---------------------------------------------------------- 死活题改卷 API
+        def _api_study_problem(self, qs):
+            pid = (qs.get("id") or [""])[0]
+            try:
+                prob = venue.study.get_problem_full(pid)
+            except QuizError as exc:
+                return self._json({"error": str(exc)}, 400)
+            if prob is None:
+                return self._json({"error": "没有这道题"}, 404)
+            return self._json({"problem": prob})
+
+        def _api_study_save(self, data):
+            if not isinstance(data, dict):
+                return self._json({"error": "请求体应为 JSON 对象"}, 400)
+            raw = data.get("problem")
+            try:
+                summary = venue.study.save_problem(raw)
+            except QuizError as exc:
+                return self._json({"error": str(exc)}, 400)
+            except OSError as exc:
+                return self._json({"error": f"题库保存失败：{exc}"}, 500)
+            return self._json({"ok": True, "problem": summary}, 200)
+
+        def _api_study_delete(self, data):
+            if not isinstance(data, dict):
+                return self._json({"error": "请求体应为 JSON 对象"}, 400)
+            try:
+                result = venue.study.delete_problem(data.get("id"))
+            except QuizError as exc:
+                return self._json({"error": str(exc)}, 400)
+            except OSError as exc:
+                return self._json({"error": f"题库保存失败：{exc}"}, 500)
+            result["ok"] = True
+            return self._json(result)
+
+        def _api_study_import(self, data):
+            if not isinstance(data, dict):
+                return self._json({"error": "请求体应为 JSON 对象"}, 400)
+            try:
+                result = venue.study.import_problems(
+                    data.get("content") or "",
+                    fmt=data.get("format") or "json",
+                    name=data.get("name") or "")
+            except QuizError as exc:
+                return self._json({"error": str(exc)}, 400)
+            except OSError as exc:
+                return self._json({"error": f"题库保存失败：{exc}"}, 500)
+            return self._json(result)
+
         def _api_study_view(self, path):
             sid = path[len("/api/study/"):].strip("/")
             try:
@@ -548,6 +622,8 @@ def _make_handler(venue: "VenueServer"):
                 return self._json({"error": str(exc)}, 404)
 
         def _api_study_start(self, data):
+            if not isinstance(data, dict):
+                return self._json({"error": "请求体应为 JSON 对象"}, 400)
             pid = data.get("id") or data.get("problem")
             try:
                 streak = data.get("streak_needed")
@@ -562,6 +638,8 @@ def _make_handler(venue: "VenueServer"):
             return self._json(session.to_dict(), 201)
 
         def _api_study_action(self, path, data):
+            if not isinstance(data, dict):
+                return self._json({"error": "请求体应为 JSON 对象"}, 400)
             parts = [q for q in path.split("/") if q]   # api/study/<sid>/<action>
             if len(parts) < 3 or parts[:2] != ["api", "study"]:
                 return self._json({"error": "not found", "path": path}, 404)

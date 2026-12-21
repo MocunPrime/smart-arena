@@ -13,6 +13,7 @@
       <a href="/" class="back">← 首页</a>
       <a href="/play" class="back">对弈大厅</a>
       <a href="/records" class="back">棋谱存档</a>
+      <a href="/study/editor" class="back">题库编辑</a>
       <span class="badge" id="difficulty">--</span>
       <span class="muted" id="goal">做死活题，软件按胜率改卷：连续走对即判做对</span>
     </div>
@@ -34,6 +35,22 @@
       <div class="hintbar" id="pick-hint">选好题目后点“开始做题”。</div>
     </section>
 
+    <section class="panel">
+      <div class="panel-title">题集导入 / 管理 <span class="muted">SGF 公开格式 · JSON 题目数组</span></div>
+      <div class="form">
+        <label>题集文件（.sgf / .json）
+          <input id="import-file" type="file" accept=".sgf,.json,application/json,application/x-go-sgf">
+        </label>
+        <label>题集名称（可选）
+          <input id="import-name" type="text" maxlength="120" placeholder="例如：我的死活题集">
+        </label>
+        <label class="btnrow">&nbsp;
+          <button id="import-btn">导入题集</button>
+        </label>
+      </div>
+      <div class="hintbar" id="import-hint">可导入你有权使用的 SGF / JSON 题集；文件不超过 2 MB。</div>
+    </section>
+
     <div class="boardwrap">
       <canvas id="board" width="560" height="560"></canvas>
       <div class="boardfoot" id="boardfoot">　</div>
@@ -50,6 +67,7 @@
     <div class="toolbar" id="toolbar">
       <button id="hintbtn">提示</button>
       <button id="resetbtn">重做本题</button>
+      <a id="editbtn" class="btnlink" href="/study/editor">编辑当前题</a>
     </div>
 
     <section class="panel" id="historypanel" hidden>
