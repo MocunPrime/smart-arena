@@ -18,6 +18,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from ..ai_difficulty import (
+    DEFAULT_AI_DIFFICULTY,
+    ai_difficulty_label,
+    parse_ai_difficulty,
+)
 from ..model import Color, GameType
 from ..referee import TimeControl
 from ..tournament import Table, Tournament
@@ -116,6 +121,7 @@ class Room:
     code: str
     table: Table
     mode: str = "pvp"                     # pvp 人人 / pve 人机
+    ai_difficulty: str = DEFAULT_AI_DIFFICULTY
     host_token: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     closed: bool = False
@@ -129,6 +135,9 @@ class Room:
 
     def __post_init__(self) -> None:
         self.seats = {BLACK: self.seats.get(BLACK), WHITE: self.seats.get(WHITE)}
+        self.ai_difficulty = (
+            parse_ai_difficulty(self.ai_difficulty, default=DEFAULT_AI_DIFFICULTY)
+            or DEFAULT_AI_DIFFICULTY)
         self._sync_names()
 
     # ------------------------------------------------------------------ 基本属性
@@ -196,11 +205,20 @@ class Room:
         self._sync_names()
         return seat
 
-    def add_ai(self, color: Color, name: str = "AI·启发式") -> Seat:
-        """在指定颜色上放一个 AI 对手。"""
+    def add_ai(self, color: Color, name: Optional[str] = None,
+               difficulty: Optional[str] = None) -> Seat:
+        """在指定颜色上放一个 AI 对手，并按难度生成默认昵称。"""
         if self.seats.get(color) is not None:
             raise PlayError(f"{color.name_cn}方座位已被占用")
-        seat = Seat(color=color, name=name, token="ai:" + secrets.token_hex(4), is_ai=True)
+        if difficulty is not None:
+            level = parse_ai_difficulty(difficulty)
+            if level is None:
+                raise PlayError("未知 AI 难度")
+            self.ai_difficulty = level
+        label = ai_difficulty_label(self.ai_difficulty)
+        seat_name = (name or f"AI·{label}").strip()[:16]
+        seat = Seat(color=color, name=seat_name,
+                    token="ai:" + secrets.token_hex(4), is_ai=True)
         self.seats[color] = seat
         self._sync_names()
         return seat
@@ -218,6 +236,9 @@ class Room:
             "table": self.no,
             "mode": self.mode,
             "mode_cn": "人机对战" if self.mode == "pve" else "玩家对战",
+            "ai_difficulty": self.ai_difficulty if self.mode == "pve" else None,
+            "ai_difficulty_cn": (ai_difficulty_label(self.ai_difficulty)
+                                 if self.mode == "pve" else None),
             "status": self.status,
             "full": self.is_full,
             "closed": self.closed,
@@ -347,6 +368,9 @@ class RoomManager:
             "code": room.code,
             "mode": room.mode,
             "mode_cn": room.to_dict()["mode_cn"],
+            "ai_difficulty": room.ai_difficulty if room.mode == "pve" else None,
+            "ai_difficulty_cn": (ai_difficulty_label(room.ai_difficulty)
+                                 if room.mode == "pve" else None),
             "room_status": room.status,
             "seats": room.to_dict()["seats"],
             "free_colors": [c.name for c in room.free_colors()],
@@ -356,9 +380,12 @@ class RoomManager:
                 "color": seat.color.name if seat else None,
                 "color_cn": seat.color.name_cn if seat else None,
                 "name": seat.name if seat else None,
+                "is_host": bool(seat and seat.is_host),
             },
             "can_move": bool(seat and not seat.is_ai and not room.game_over
                              and to_play is seat.color),
+            "can_change_ai_difficulty": bool(
+                seat and seat.is_host and room.mode == "pve" and not room.game_over),
             "seat_tokens": None,        # 永不外泄
             "idle_timeout": self.idle_timeout,
             "idle_remaining": self.idle_remaining(room),
@@ -374,12 +401,16 @@ class RoomManager:
 
     def create(self, game_type: GameType, size: Optional[int] = None, mode: str = "pvp",
                host_name: str = "玩家", host_color: Color = BLACK,
-               ai_name: str = "AI·启发式", label: str = "",
-               time_control: Optional[TimeControl] = None, **rule_kwargs
+               ai_name: Optional[str] = None, label: str = "",
+               time_control: Optional[TimeControl] = None,
+               ai_difficulty: str = DEFAULT_AI_DIFFICULTY, **rule_kwargs
                ) -> Tuple[Room, Seat]:
         """新建房间：房主落座；人机模式下 AI 自动坐上另一侧。"""
         if mode not in ("pvp", "pve"):
             raise PlayError("未知对战模式")
+        level = parse_ai_difficulty(ai_difficulty, default=DEFAULT_AI_DIFFICULTY)
+        if level is None:
+            raise PlayError("未知 AI 难度")
         with self._lock:
             if len([r for r in self.rooms.values() if not r.closed]) >= MAX_ROOMS:
                 raise PlayError("房间数量已达上限")
@@ -391,12 +422,12 @@ class RoomManager:
             table = self.tournament.create_table(
                 no, game_type, size=size, black="黑方", white="白方",
                 label=label or f"对局 {code}", time_control=eff_time)
-            room = Room(code=code, table=table, mode=mode)
+            room = Room(code=code, table=table, mode=mode, ai_difficulty=level)
             self.touch(room)
             self.rooms[code] = room
         seat = room.join(host_color, host_name)
         if mode == "pve":
-            room.add_ai(host_color.opposite, ai_name)
+            room.add_ai(host_color.opposite, ai_name, difficulty=level)
         self._publish(room)
         if mode == "pve":
             self.maybe_ai_move(room)        # AI 执黑时先行
@@ -409,6 +440,37 @@ class RoomManager:
         self.touch(room)
         self._publish(room)
         return room, seat
+
+    def set_ai_difficulty(self, code: str, token: str, difficulty) -> dict:
+        """房主在对局中切换人机难度；从 AI 的下一手开始生效。"""
+        room = self.require(code)
+        seat = self._seat_or_fail(room, token)
+        if room.mode != "pve":
+            raise PlayError("只有人机对战可以切换 AI 难度")
+        if not seat.is_host:
+            raise PlayError("只有房主可以切换 AI 难度")
+        if room.game_over:
+            raise PlayError("本局已结束，不能切换 AI 难度")
+        level = parse_ai_difficulty(difficulty)
+        if level is None:
+            raise PlayError("未知 AI 难度，可选：9级至1级、1段至9段")
+        label = ai_difficulty_label(level)
+        with self._lock:
+            room.ai_difficulty = level
+            for ai_seat in room.seats.values():
+                if ai_seat is not None and ai_seat.is_ai:
+                    ai_seat.name = f"AI·{label}"[:16]
+            room._sync_names()
+            self.touch(room)
+        self._publish(room)
+        return {
+            "ok": True,
+            "ai_difficulty": level,
+            "ai_difficulty_cn": label,
+            "message": f"AI 难度已切换为{label}，下一手生效",
+            "room": room.to_dict(),
+            "view": self.view(room, seat.token),
+        }
 
     def close(self, code: str, reason: str = "manual") -> bool:
         room = self.get(code)
@@ -467,7 +529,11 @@ class RoomManager:
         seat = room.seats.get(room.referee.rules.to_play)
         if seat is None or not seat.is_ai:
             return None
-        point = self._ai.choose(room.referee.rules, seat.color)
+        try:
+            point = self._ai.choose(room.referee.rules, seat.color,
+                                    difficulty=room.ai_difficulty)
+        except TypeError:                 # 兼容旧版只接收 (rules, color) 的注入 AI
+            point = self._ai.choose(room.referee.rules, seat.color)
         if point is None:
             outcome = room.referee.play_pass(seat.color)
         else:

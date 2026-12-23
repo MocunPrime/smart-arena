@@ -48,6 +48,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import urlparse, parse_qs
 
+from ..ai_difficulty import (
+    DEFAULT_AI_DIFFICULTY,
+    ai_difficulty_options,
+    parse_ai_difficulty,
+)
 from ..model import Color, GameType
 from ..ai import HeuristicEvaluator, make_evaluator
 from ..referee import TimeControl
@@ -139,10 +144,8 @@ class VenueServer:
         if records_dir is not None:
             room_kwargs["records_dir"] = records_dir
         room_kwargs["time_control"] = time_control
-        # 线上对弈房间（默认空闲 30 分钟自动关闭，并自动保存棋谱）
-        self.rooms = RoomManager(tournament, **room_kwargs)
-        # 胜率分析器：优先用调用方注入的评估器（如内置 KataGo），
-        # 其次按 KataGo 路径构造，都没有时回退内置启发式（纯逻辑、瞬时）。
+        # 胜率分析 / 人机陪练共用的评估器：优先用调用方注入的引擎（如内置
+        # KataGo），其次按 KataGo 路径构造，都没有时回退内置启发式。
         self.engine_path = engine_path
         if evaluator is not None:
             self.evaluator = evaluator
@@ -150,6 +153,11 @@ class VenueServer:
             self.evaluator = make_evaluator(engine_path)
         else:
             self.evaluator = HeuristicEvaluator()
+        # 线上对弈房间（默认空闲 30 分钟自动关闭，并自动保存棋谱）。
+        # 人机房间直接复用评估器落子：围棋走 KataGo（按难度调 maxVisits），
+        # 五子棋/翻转棋或引擎不可用时自动走带难度的启发式。
+        ai_player = self.evaluator if hasattr(self.evaluator, "choose") else None
+        self.rooms = RoomManager(tournament, ai_player=ai_player, **room_kwargs)
         self.study = StudyManager(evaluator=self.evaluator,
                                   library=ProblemLibrary(store_dir=study_dir))   # 死活题改卷
         self._eval_cache: dict = {}                  # 棋谱名 -> {source,total,points}
@@ -215,10 +223,13 @@ def _make_handler(venue: "VenueServer"):
             self.end_headers()
             self.wfile.write(body)
 
-        def _bytes(self, body: bytes, ctype: str, code=200):
+        def _bytes(self, body: bytes, ctype: str, code=200, no_store=False):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            if no_store:
+                # 单文件 EXE 更新后浏览器可能缓存旧 JS/CSS，静态资源一律不缓存。
+                self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -232,7 +243,7 @@ def _make_handler(venue: "VenueServer"):
                 body = f.read()
             if ext == ".html":
                 body = self._render_html(body.decode("utf-8")).encode("utf-8")
-            self._bytes(body, MIME.get(ext, "application/octet-stream"))
+            self._bytes(body, MIME.get(ext, "application/octet-stream"), no_store=True)
 
         def _render_html(self, text: str) -> str:
             qr = qr_png_data_uri(venue.base_url, scale=6) or ""
@@ -254,6 +265,11 @@ def _make_handler(venue: "VenueServer"):
                 return self._file("replay.html")
             if path.startswith("/room/"):
                 return self._file("game.html")
+            if path == "/api/ai-difficulties":
+                return self._json({
+                    "default": DEFAULT_AI_DIFFICULTY,
+                    "difficulties": ai_difficulty_options(),
+                })
             if path == "/api/rooms":
                 return self._json(venue.rooms.snapshot())
             if path == "/api/records":
@@ -501,6 +517,12 @@ def _make_handler(venue: "VenueServer"):
             except ValueError:
                 return self._json({"error": f"未知棋种 {data.get('game_type')}"}, 400)
             mode = (data.get("mode") or "pvp").lower()
+            ai_difficulty = parse_ai_difficulty(
+                data.get("ai_difficulty"), default=DEFAULT_AI_DIFFICULTY)
+            if ai_difficulty is None:
+                return self._json({
+                    "error": "未知 AI 难度，可选：9级至1级、1段至9段"
+                }, 400)
             host_color = parse_color(data.get("color")) or Color.BLACK
             size = data.get("size")
             try:
@@ -517,6 +539,7 @@ def _make_handler(venue: "VenueServer"):
                     host_color=host_color,
                     label=data.get("label", ""),
                     time_control=_time_control_from(data),
+                    ai_difficulty=ai_difficulty,
                     **kwargs)
             except PlayError as exc:
                 return self._json({"error": str(exc)}, 400)
@@ -557,6 +580,9 @@ def _make_handler(venue: "VenueServer"):
                     result = venue.rooms.pass_turn(code, token)
                 elif action == "resign":
                     result = venue.rooms.resign(code, token)
+                elif action == "ai-difficulty":
+                    result = venue.rooms.set_ai_difficulty(
+                        code, token, data.get("difficulty"))
                 else:
                     return self._json({"error": f"未知操作 {action}"}, 404)
             except PlayError as exc:

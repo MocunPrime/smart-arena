@@ -11,6 +11,7 @@ function pct(x){ return (Math.round((x || 0) * 1000) / 10).toFixed(1) + '%'; }
 function statusCn(s){ return {playing:'进行中', waiting:'等待对手', ready:'待开局', finished:'已结束'}[s] || s; }
 function coordStr(c, size){ return COL[c[0]] + (size - c[1]); }
 function colorCn(c){ return c === 'BLACK' ? '黑' : (c === 'WHITE' ? '白' : '-'); }
+function aiDifficultyCn(k){ if(!k) return ''; const m = /^([1-9])([kd])$/.exec(k); return m ? (m[1] + (m[2] === 'k' ? '级' : '段')) : k; }
 
 let current = null;                       // 最新房间视图
 let token = '';
@@ -273,6 +274,19 @@ function renderToolbar(v){
   const pass = el('passbtn'), res = el('resignbtn');
   if(pass){ pass.disabled = !can; }
   if(res){ res.disabled = !(v.viewer && v.viewer.seated) || v.game_over; }
+  const aiWrap = el('ai-difficulty-wrap'), aiSel = el('ai-difficulty');
+  if(aiWrap && aiSel){
+    const pve = v.mode === 'pve';
+    const canSet = !!(v.can_change_ai_difficulty);
+    aiWrap.hidden = !pve;
+    if(pve){
+      aiSel.value = v.ai_difficulty || '5k';
+      aiSel.disabled = !canSet;
+      aiWrap.title = canSet
+        ? '切换后从 AI 的下一手开始生效'
+        : (v.game_over ? '本局已结束，不能切换难度' : '只有房主可以切换 AI 难度');
+    }
+  }
   const hint = el('hint');
   if(v.game_over){ hint.textContent = '本局已结束。'; hint.className = 'hintbar'; return; }
   if(!v.viewer || !v.viewer.seated){ hint.textContent = '你还没有落座，可先用上面对局码加入。'; hint.className = 'hintbar'; return; }
@@ -367,6 +381,24 @@ el('resignbtn').onclick = async () => {
 el('passlogbtn').onclick = () => {
   if(!current){ toast('尚无对局数据', 'bad'); return; }
   showPassLog(current);
+};
+
+el('ai-difficulty').onchange = async (ev) => {
+  if(!current || current.mode !== 'pve') return;
+  const sel = ev.target;
+  const old = current.ai_difficulty || '5k';
+  sel.disabled = true;
+  const d = await post('/api/room/' + code + '/ai-difficulty', {
+    token, difficulty: sel.value
+  });
+  if(d.error){
+    sel.value = old;
+    sel.disabled = false;
+    toast(d.error, 'bad');
+    return;
+  }
+  if(d.view) update(d.view);
+  toast(d.message || ('AI 难度已切换为' + (d.ai_difficulty_cn || aiDifficultyCn(sel.value)) + '，下一手生效'), 'ok');
 };
 
 el('join-btn').onclick = async () => {

@@ -58,6 +58,32 @@
     </section>
 
     <div class="toolbar" id="toolbar">
+      <label id="ai-difficulty-wrap" class="toolbar-select" hidden>AI 难度
+        <select id="ai-difficulty" title="切换后从 AI 的下一手开始生效">
+          <optgroup label="级位（9级 → 1级）">
+            <option value="9k">9级</option>
+            <option value="8k">8级</option>
+            <option value="7k">7级</option>
+            <option value="6k">6级</option>
+            <option value="5k">5级</option>
+            <option value="4k">4级</option>
+            <option value="3k">3级</option>
+            <option value="2k">2级</option>
+            <option value="1k">1级</option>
+          </optgroup>
+          <optgroup label="段位（1段 → 9段）">
+            <option value="1d">1段</option>
+            <option value="2d">2段</option>
+            <option value="3d">3段</option>
+            <option value="4d">4段</option>
+            <option value="5d">5段</option>
+            <option value="6d">6段</option>
+            <option value="7d">7段</option>
+            <option value="8d">8段</option>
+            <option value="9d">9段</option>
+          </optgroup>
+        </select>
+      </label>
       <button id="passbtn">停一手</button>
       <button id="passlogbtn">弃权记录</button>
       <button id="resignbtn" class="danger">认输</button>

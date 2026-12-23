@@ -12,9 +12,15 @@
 """
 from __future__ import annotations
 
+import math
 import random
 from typing import Optional, Tuple
 
+from ..ai_difficulty import (
+    AI_DIFFICULTY_PROFILES,
+    DEFAULT_AI_DIFFICULTY,
+    parse_ai_difficulty,
+)
 from ..model import Color, GameType
 from ..rules.base import RuleSet
 
@@ -132,36 +138,51 @@ def _go_point_score(rules: RuleSet, x: int, y: int, color: Color) -> float:
 
 
 class HeuristicPlayer:
-    """按棋种走启发式最佳点的"陪练 AI"。"""
+    """按棋种走启发式最佳点的"陪练 AI"。
+
+    ``difficulty`` 会真实改变选点策略：高级难度总是选择当前评分最高的点；
+    入门 / 初级 / 中级会按各自概率探索候选池中的次优手，因此同一局面下
+    不同难度可以走出不同结果，而不只是改变名称。
+    """
 
     name = "heuristic"
     label = "AI·启发式"
 
-    def __init__(self, seed: Optional[int] = None):
+    def __init__(self, seed: Optional[int] = None,
+                 difficulty: str = DEFAULT_AI_DIFFICULTY):
         self._rng = random.Random(seed)
+        self.difficulty = (parse_ai_difficulty(difficulty, default=DEFAULT_AI_DIFFICULTY)
+                           or DEFAULT_AI_DIFFICULTY)
 
     # ------------------------------------------------------------------ 接口
-    def choose(self, rules: RuleSet, color: Color) -> Optional[Coord]:
-        """返回一手 (x, y)；无子可下时返回 None（由调用方停一手）。"""
+    def choose(self, rules: RuleSet, color: Color,
+               difficulty: Optional[str] = None) -> Optional[Coord]:
+        """返回一手 (x, y)；无子可下时返回 None（由调用方停一手）。
+
+        ``difficulty`` 传入时覆盖实例默认难度；未传时使用实例默认值。
+        返回值始终是 ``rules.legal_moves(color)`` 中的一个合法点。
+        """
         if rules.game_over:
             return None
         moves = rules.legal_moves(color)
         if not moves:
             return None
+        level = (parse_ai_difficulty(difficulty, default=self.difficulty)
+                 or DEFAULT_AI_DIFFICULTY)
         game_type = rules.game_type
         if game_type is GameType.GOMOKU:
-            return self._choose_gomoku(rules, color, moves)
+            return self._choose_gomoku(rules, color, moves, level)
         if game_type is GameType.REVERSI:
-            return self._choose_reversi(rules, color, moves)
-        return self._choose_go(rules, color, moves)
+            return self._choose_reversi(rules, color, moves, level)
+        return self._choose_go(rules, color, moves, level)
 
     def close(self) -> None:            # 与 KataGoEvaluator 保持同一接口
         pass
 
     # ------------------------------------------------------------------ 各棋种
-    def _choose_gomoku(self, rules, color, moves) -> Coord:
+    def _choose_gomoku(self, rules, color, moves, difficulty) -> Coord:
         opponent = color.opposite
-        best, best_score = moves[0], None
+        scored = []
         for x, y in moves:
             score = self._hypothetical(rules, x, y, color, _gomoku_point_score)
             block = self._hypothetical(rules, x, y, opponent, _gomoku_point_score)
@@ -171,30 +192,46 @@ class HeuristicPlayer:
             elif block >= GOMOKU_PATTERN[(5, 2)]:
                 total += 6_000_000           # 对手能成五，必须堵
             total += self._rng.random()      # 同分随机，避免每局一模一样
-            if best_score is None or total > best_score:
-                best, best_score = (x, y), total
-        return best
+            scored.append((total, (x, y)))
+        return self._pick(scored, difficulty)
 
-    def _choose_reversi(self, rules, color, moves) -> Coord:
-        best, best_score = moves[0], None
+    def _choose_reversi(self, rules, color, moves, difficulty) -> Coord:
+        scored = []
         for x, y in moves:
             flips = _reversi_flips(rules, x, y, color)
             score = _reversi_weight(rules.size, x, y) + 0.6 * flips
             score += self._rng.random()
-            if best_score is None or score > best_score:
-                best, best_score = (x, y), score
-        return best
+            scored.append((score, (x, y)))
+        return self._pick(scored, difficulty)
 
-    def _choose_go(self, rules, color, moves) -> Optional[Coord]:
+    def _choose_go(self, rules, color, moves, difficulty) -> Optional[Coord]:
         candidates = [m for m in moves if not _is_own_eye(rules, m[0], m[1], color)]
         if not candidates:
             candidates = moves
-        best, best_score = candidates[0], None
+        scored = []
         for x, y in candidates:
             score = _go_point_score(rules, x, y, color) + self._rng.random()
-            if best_score is None or score > best_score:
-                best, best_score = (x, y), score
-        return best
+            scored.append((score, (x, y)))
+        return self._pick(scored, difficulty)
+
+    # ------------------------------------------------------------------ 难度
+    def _pick(self, scored, difficulty: str) -> Coord:
+        """按难度从已评分候选里选点：高难度取最优，低难度按概率探索次优。"""
+        scored.sort(key=lambda item: item[0], reverse=True)
+        if len(scored) <= 1:
+            return scored[0][1]
+        profile = AI_DIFFICULTY_PROFILES.get(
+            difficulty, AI_DIFFICULTY_PROFILES[DEFAULT_AI_DIFFICULTY])
+        if self._rng.random() < float(profile["best_probability"]):
+            return scored[0][1]
+        pool_size = max(
+            int(profile["min_pool"]),
+            int(math.ceil(len(scored) * float(profile["explore_fraction"]))),
+        )
+        pool = scored[1:min(len(scored), max(1, pool_size))]
+        if not pool:
+            return scored[0][1]
+        return self._rng.choice(pool)[1]
 
     # ------------------------------------------------------------------ 工具
     @staticmethod

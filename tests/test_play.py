@@ -316,6 +316,97 @@ class PlayHttpTest(unittest.TestCase):
         self.assertEqual(st, 400)
         self.assertIn("error", err)
 
+    def test_ai_difficulty_api_and_create_validation(self):
+        st, body = self._get("/api/ai-difficulties")
+        self.assertEqual(st, 200)
+        info = json.loads(body)
+        expected = [
+            "9k", "8k", "7k", "6k", "5k", "4k", "3k", "2k", "1k",
+            "1d", "2d", "3d", "4d", "5d", "6d", "7d", "8d", "9d",
+        ]
+        self.assertEqual(info["default"], "5k")
+        self.assertEqual([x["value"] for x in info["difficulties"]], expected)
+        self.assertEqual([x["label"] for x in info["difficulties"]], [
+            "9级", "8级", "7级", "6级", "5级", "4级", "3级", "2级", "1级",
+            "1段", "2段", "3段", "4段", "5段", "6段", "7段", "8段", "9段",
+        ])
+
+        for page_path in ("/play", "/room/ABCD"):
+            st, page = self._get(page_path)
+            self.assertEqual(st, 200)
+            for key in expected:
+                self.assertIn(f'value="{key}"'.encode("utf-8"), page)
+
+        st, d = self._post("/api/room/create", {
+            "game_type": "go", "size": 9, "mode": "pve",
+            "color": "BLACK", "name": "甲", "ai_difficulty": "9d",
+        })
+        self.assertEqual(st, 201)
+        self.assertEqual(d["room"]["ai_difficulty"], "9d")
+        self.assertEqual(d["room"]["ai_difficulty_cn"], "9段")
+        self.assertEqual(d["view"]["ai_difficulty"], "9d")
+        self.assertTrue(d["view"]["can_change_ai_difficulty"])
+
+        st, err = self._post("/api/room/create", {
+            "game_type": "go", "size": 9, "mode": "pve",
+            "color": "BLACK", "name": "甲", "ai_difficulty": "10d",
+        }, allow_error=True)
+        self.assertEqual(st, 400)
+        self.assertIn("9级", err["error"])
+
+    def test_ai_difficulty_switch_and_static_no_store(self):
+        st, d = self._post("/api/room/create", {
+            "game_type": "gomoku", "size": 15, "mode": "pve",
+            "color": "BLACK", "name": "甲", "ai_difficulty": "9k",
+        })
+        self.assertEqual(st, 201)
+        code, token = d["code"], d["seat"]["token"]
+        self.assertEqual(d["room"]["ai_difficulty_cn"], "9级")
+
+        st, body = self._get(f"/api/room/{code}?token={token}")
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)["can_change_ai_difficulty"])
+
+        st, changed = self._post(f"/api/room/{code}/ai-difficulty", {
+            "token": token, "difficulty": "9段",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(changed["ai_difficulty"], "9d")
+        self.assertEqual(changed["room"]["ai_difficulty"], "9d")
+        self.assertEqual(changed["view"]["ai_difficulty_cn"], "9段")
+
+        st, err = self._post(f"/api/room/{code}/ai-difficulty", {
+            "token": "bad-token", "difficulty": "9k",
+        }, allow_error=True)
+        self.assertEqual(st, 400)
+
+        st, err = self._post(f"/api/room/{code}/ai-difficulty", {
+            "token": token, "difficulty": "invalid",
+        }, allow_error=True)
+        self.assertEqual(st, 400)
+
+        st, _ = self._post(f"/api/room/{code}/resign", {"token": token})
+        self.assertEqual(st, 200)
+        st, err = self._post(f"/api/room/{code}/ai-difficulty", {
+            "token": token, "difficulty": "9k",
+        }, allow_error=True)
+        self.assertEqual(st, 400)
+
+        st, pvp = self._post("/api/room/create", {
+            "game_type": "go", "size": 9, "mode": "pvp",
+            "color": "BLACK", "name": "乙",
+        })
+        self.assertEqual(st, 201)
+        st, err = self._post(f"/api/room/{pvp['code']}/ai-difficulty", {
+            "token": pvp["seat"]["token"], "difficulty": "9d",
+        }, allow_error=True)
+        self.assertEqual(st, 400)
+
+        for path in ("/static/game.js", "/static/play.js", "/room/ABCD"):
+            with self.subTest(path=path):
+                with urllib.request.urlopen(self.base + path, timeout=5) as r:
+                    self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+
     def test_venue_disabled_by_default(self):
         st, _ = self._get("/api/tables", allow_error=True)
         self.assertEqual(st, 503)
@@ -325,7 +416,6 @@ class PlayHttpTest(unittest.TestCase):
         self.assertEqual(st, 503)
         st, _ = self._get("/api/rooms")
         self.assertEqual(st, 200)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

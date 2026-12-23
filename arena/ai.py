@@ -18,6 +18,11 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from .ai_difficulty import (
+    AI_DIFFICULTY_PROFILES,
+    DEFAULT_AI_DIFFICULTY,
+    parse_ai_difficulty,
+)
 from .model import Color, GameType
 from .rules.base import RuleSet
 
@@ -159,9 +164,20 @@ class GtpClient:
 
 # ---------------------------------------------------------------------- 启发式
 class HeuristicEvaluator:
-    """无外部引擎时的回退评估，用于演示与测试。"""
+    """无外部引擎时的回退评估与陪练，用于演示与测试。"""
 
     name = "heuristic"
+
+    def __init__(self):
+        self._player = None
+
+    def choose(self, rules: RuleSet, color: Color,
+               difficulty: Optional[str] = None):
+        """作为人机对手走一手；延迟导入避免 ai/play 模块循环依赖。"""
+        if self._player is None:
+            from .play.ai_player import HeuristicPlayer
+            self._player = HeuristicPlayer(difficulty=DEFAULT_AI_DIFFICULTY)
+        return self._player.choose(rules, color, difficulty=difficulty)
 
     def win_rate(self, rules: RuleSet) -> EvalResult:
         gt = rules.game_type
@@ -209,6 +225,7 @@ class KataGoEvaluator:
         self.client: Optional[GtpClient] = None
         self.available = False
         self.name = "katago"
+        self.default_max_visits = 500
         self._lock = threading.Lock()   # 串行化对引擎进程的访问（HTTP 多线程）
         if engine_path:
             cmd = [engine_path, "gtp"]
@@ -236,6 +253,42 @@ class KataGoEvaluator:
             else:
                 self.client.command(
                     f"play {mv.color.name.lower()} {coord_to_gtp(mv.x, mv.y, rules.size)}")
+
+    def choose(self, rules: RuleSet, color: Color,
+               difficulty: Optional[str] = None):
+        """按难度让 KataGo 落子；非围棋或引擎异常时回退带难度的启发式。"""
+        level = (parse_ai_difficulty(difficulty, default=DEFAULT_AI_DIFFICULTY)
+                 or DEFAULT_AI_DIFFICULTY)
+        if (rules.game_type is not GameType.GO or not self.available
+                or not self.client):
+            return self.fallback.choose(rules, color, difficulty=level)
+
+        visits = int(AI_DIFFICULTY_PROFILES[level]["max_visits"])
+        try:
+            with self._lock:
+                try:
+                    self._sync(rules)
+                    # 难度通过真实搜索量生效；禁止引擎擅自认输，避免盘面尚可时直接结束。
+                    self.client.command(f"kata-set-param maxVisits {visits}")
+                    self.client.command("kata-set-param allowResignation false")
+                    reply = self.client.command(f"genmove {color.name.lower()}")
+                finally:
+                    try:
+                        self.client.command(
+                            f"kata-set-param maxVisits {self.default_max_visits}")
+                    except Exception:
+                        pass
+        except Exception:
+            self.available = False
+            return self.fallback.choose(rules, color, difficulty=level)
+
+        first = (reply or "").splitlines()[0].strip() if (reply or "").strip() else ""
+        if first.lower() in ("", "pass", "resign"):
+            return None
+        try:
+            return gtp_to_coord(first, rules.size)
+        except (ValueError, IndexError):
+            return self.fallback.choose(rules, color, difficulty=level)
 
     def win_rate(self, rules: RuleSet) -> EvalResult:
         if not self.available or not self.client:

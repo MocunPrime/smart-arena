@@ -6,6 +6,7 @@ function el(id){ return document.getElementById(id); }
 function pct(x){ return (Math.round((x || 0) * 1000) / 10).toFixed(1) + '%'; }
 function statusCn(s){ return {playing:'进行中', waiting:'等待对手', ready:'待开局', finished:'已结束'}[s] || s; }
 function modeCn(m){ return m === 'pve' ? '人机' : '真人'; }
+function aiDifficultyCn(k){ if(!k) return ''; const m = /^([1-9])([kd])$/.exec(k); return m ? (m[1] + (m[2] === 'k' ? '级' : '段')) : k; }
 
 // ------------------------------------------------------------------ 表单
 function fillSizes(){
@@ -15,6 +16,14 @@ function fillSizes(){
 }
 el('f-game').onchange = fillSizes;
 fillSizes();
+
+function syncAiDifficulty(){
+  const wrap = el('ai-difficulty-wrap');
+  if(!wrap) return;
+  wrap.hidden = el('f-mode').value !== 'pve';
+}
+el('f-mode').onchange = syncAiDifficulty;
+syncAiDifficulty();
 
 (function initName(){
   let name = '';
@@ -62,6 +71,7 @@ el('create-btn').onclick = async () => {
     time_total: parseInt((el('f-total') || {}).value, 10) || 0,
     time_per_move: parseInt((el('f-permove') || {}).value, 10) || 0
   };
+  if(payload.mode === 'pve') payload.ai_difficulty = el('f-ai-difficulty').value;
   hint('create-hint', '正在创建…');
   const btn = el('create-btn');
   btn.disabled = true;
@@ -118,6 +128,7 @@ function makeRoomCard(room){
     '<div class="no">' + room.code + ' <span class="badge ' + (room.status || '') + '">' +
       statusCn(room.status) + '</span></div>' +
     '<div class="meta">' + (room.game_name_cn || '') + ' · ' + modeCn(room.mode) +
+      (room.mode === 'pve' ? ('（AI 难度：' + (room.ai_difficulty_cn || aiDifficultyCn(room.ai_difficulty) || '5级') + '）') : '') +
       ' · 第 ' + (room.move_number || 0) + ' 手</div>' +
     '<div class="players"><span>● ' + seatText(room, 'BLACK') + '</span>' +
       '<span>○ ' + seatText(room, 'WHITE') + '</span></div>' +

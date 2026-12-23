@@ -18,7 +18,7 @@ def main():
             respond("MockGTP")
         elif op in ("version",):
             respond("1.0")
-        elif op in ("boardsize", "komi", "clear_board", "play", "time_left"):
+        elif op in ("boardsize", "komi", "clear_board", "play", "time_left", "kata-set-param"):
             respond("")
         elif op == "genmove":
             respond("D4")
