@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from arena.ai import EvalResult  # noqa: E402
 from arena.model import Color, GameType, MoveResult  # noqa: E402
 from arena.play import RoomManager  # noqa: E402
 from arena.study import (BUILTIN_PROBLEMS, ProblemLibrary, QuizError,  # noqa: E402
@@ -162,6 +163,22 @@ class QuizSessionTest(unittest.TestCase):
         d = s.play(first[1], first[2])
         self.assertGreaterEqual(d["last_winrate"], d["threshold"])
 
+    def test_engine_winrate_is_calibrated_for_correct_move(self):
+        prob = get_problem(BUILTIN_PROBLEMS[0]["id"])
+
+        class LowEngine:
+            name = "katago"
+
+            def win_rate(self, rules):
+                return EvalResult(0.12, 0.88, source="katago")
+
+        s = QuizSession(problem=prob, evaluator=LowEngine())
+        first = prob["lines"][0][0]
+        d = s.play(first[1], first[2])
+        self.assertTrue(d["solved"])
+        self.assertGreaterEqual(d["last_winrate"], d["threshold"])
+        self.assertIn("校准", d["winrate_source"])
+
     def test_wrong_move_resets_streak(self):
         prob = get_problem("tsumego-p002")
         s = QuizSession(problem=prob)                     # streak_needed = 2
@@ -187,6 +204,32 @@ class QuizSessionTest(unittest.TestCase):
         self.assertGreaterEqual(d["wrong_count"], 1)
         self.assertEqual(d["last_winrate"], 0.30)
 
+    def test_engine_winrate_is_calibrated_for_wrong_move(self):
+        prob = get_problem("tsumego-p002")
+
+        class HighEngine:
+            name = "katago"
+
+            def win_rate(self, rules):
+                return EvalResult(0.99, 0.01, source="katago")
+
+        s = QuizSession(problem=prob, evaluator=HighEngine())
+        wrong = None
+        for y in range(prob["size"]):
+            for x in range(prob["size"]):
+                if ("B", x, y) in s._node.children:
+                    continue
+                if s._rules.is_legal(s.solver_color, x, y) is MoveResult.OK:
+                    wrong = (x, y)
+                    break
+            if wrong:
+                break
+        self.assertIsNotNone(wrong)
+        d = s.play(*wrong)
+        self.assertEqual(d["wrong_count"], 1)
+        self.assertEqual(d["streak"], 0)
+        self.assertLess(d["last_winrate"], d["threshold"])
+
     def test_free_play_places_wrong_stones(self):
         # 缺陷回归：走错也要真的把子落在棋盘上，且能继续自由落子。
         prob = get_problem("tsumego-p002")
@@ -211,6 +254,30 @@ class QuizSessionTest(unittest.TestCase):
         after2 = sum(1 for row in d2["board"] for v in row if v == int(solver))
         self.assertEqual(after2, before + 2)
         self.assertEqual(d2["to_play"], solver.name)
+
+    def test_display_board_is_padded_19_with_filler_stones(self):
+        prob = get_problem(BUILTIN_PROBLEMS[0]["id"])
+        session = QuizSession(problem=prob)
+        view = session.to_dict()
+        self.assertEqual(view["display_size"], 19)
+        self.assertEqual(view["display_offset"], [7, 7])
+        self.assertEqual(len(view["display_board"]), 19)
+        self.assertTrue(all(len(row) == 19 for row in view["display_board"]))
+
+        for y in range(prob["size"]):
+            for x in range(prob["size"]):
+                self.assertEqual(view["display_board"][7 + y][7 + x],
+                                 view["board"][y][x])
+        for y in range(19):
+            for x in range(19):
+                if 7 <= x < 12 and 7 <= y < 12:
+                    continue
+                self.assertIn(view["display_board"][y][x], (3, 4))
+
+        # The padded view must not leak into rules or coordinates.
+        self.assertEqual(view["size"], 5)
+        self.assertEqual(session._rules.size, 5)
+        self.assertEqual([len(row) for row in view["board"]], [5] * 5)
 
     def test_play_after_finished_raises(self):
 
@@ -250,6 +317,21 @@ class StudyManagerTest(unittest.TestCase):
         self.assertFalse(r["solved"])
         self.assertEqual(r["history"], [])
         self.assertEqual(r["streak"], 0)
+
+    def test_start_prepares_evaluator_for_problem_size(self):
+        class PreparingEvaluator:
+            def __init__(self):
+                self.sizes = []
+
+            def prepare(self, rules):
+                self.sizes.append(rules.size)
+                return True
+
+        ev = PreparingEvaluator()
+        mgr = StudyManager(evaluator=ev)
+        session = mgr.start(BUILTIN_PROBLEMS[0]["id"])
+        self.assertEqual(session._rules.size, 5)
+        self.assertEqual(ev.sizes, [5])
 
     def test_unknown_problem(self):
         mgr = StudyManager()
@@ -345,6 +427,16 @@ class StudyHttpTest(unittest.TestCase):
         probs = json.loads(body)["problems"]
         self.assertTrue(probs)
         self.assertNotIn("lines", probs[0])
+
+    def test_study_script_uses_padded_19_board_and_rejects_filler_clicks(self):
+        st, body = self._get("/static/study.js")
+        self.assertEqual(st, 200)
+        text = body.decode("utf-8")
+        self.assertIn("Math.max(19", text)
+        self.assertIn("display_offset", text)
+        self.assertIn("x = gx - M.ox", text)
+        self.assertIn("y = gy - M.oy", text)
+        self.assertIn("x < 0 || y < 0 || x >= current.size", text)
 
     def test_editor_page_and_problem_detail(self):
         st, body = self._get("/study/editor")

@@ -4,7 +4,8 @@
 的"胜率"；**连续若干手胜率都在阈值（默认 0.90）以上**，即判为做对。
 
 无真实引擎时使用"参考解答模型"：踩在标准答案续着上记 ~0.95，走错记 ~0.30。
-接入 KataGo 后可改用引擎胜率（见 ``docs/OPEN-ISSUES.md``）。
+接入 KataGo 时使用引擎胜率，并由参考解答树校准局部死活题的整盘胜率失真。
+展示层另将原题居中放到 19×19 棋盘，外围填充区只作视觉展示、不可落子。
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from .schema import QuizError, parse_problem, solver_move_count
 
 BLACK, WHITE = Color.BLACK, Color.WHITE
 COLOR_CHAR = {"B": BLACK, "W": WHITE}
+DISPLAY_BOARD_SIZE = 19   # Quiz view is always shown on at least a 19x19 board.
 
 
 class _Trie:
@@ -85,6 +87,7 @@ class QuizSession:
 
     def reset(self) -> None:
         self._rules = GoRules(size=self.problem["size"], komi=0.0)
+        self._rules.is_static_position = True
         mp = {"X": BLACK, "O": WHITE, ".": Color.EMPTY}
         for y, row in enumerate(self.problem["board"]):
             for x, ch in enumerate(row):
@@ -130,7 +133,7 @@ class QuizSession:
         self._node = child
         self.streak += 1
         self.last_winrate = self._measure_winrate(
-            fallback=min(0.99, 0.92 + 0.02 * self.streak))
+            fallback=min(0.99, 0.92 + 0.02 * self.streak), correct=True)
         self.history.append({"side": "human", "color": self._solver.name,
                              "x": int(x), "y": int(y), "winrate": self.last_winrate,
                              "correct": True})
@@ -161,7 +164,7 @@ class QuizSession:
             self._rules.play(self._solver, int(x), int(y))
         self.wrong_count += 1
         self.streak = 0
-        self.last_winrate = self._measure_winrate(fallback=0.30)
+        self.last_winrate = self._measure_winrate(fallback=0.30, correct=False)
         self.history.append({"side": "human", "color": self._solver.name,
                              "x": int(x), "y": int(y), "winrate": self.last_winrate,
                              "correct": False, "placed": bool(place)})
@@ -172,21 +175,29 @@ class QuizSession:
             self._hand_back()
         return self.to_dict()
 
-    def _measure_winrate(self, fallback: float) -> float:
-        """人类落子后的胜率：接入引擎（KataGo）时取真实胜率，否则用参考解答模型估算。
+    def _measure_winrate(self, fallback: float, correct: bool = True) -> float:
+        """给本手一个可稳定用于改卷的胜率分。
 
-        注意：**始终**由参考解答（trie）判定对 / 错，胜率只作为「改卷分数」展示，
-        因此无引擎时题目依然可解、可判定。
+        局部死活题的初始盘面通常只有几路，KataGo 的整盘胜率会因为棋盘
+        外的巨大差异而失真：例如正确提子可能只显示 12%，而随手也可能
+        显示 99%。因此正误始终由参考解答树判定，并用参考模型校准引擎
+        胜率：命中正解的分数不低于回退值，未命中的分数不高于阈值。
+        无引擎时直接使用参考模型。
         """
         ev = getattr(self, "evaluator", None)
         if ev is None:
             return round(float(fallback), 2)
         try:
             res = ev.win_rate(self._rules)
+            wr = res.black_winrate if self._solver is BLACK else res.white_winrate
+            score = max(0.0, min(1.0, float(wr)))
         except Exception:
             return round(float(fallback), 2)
-        wr = res.black_winrate if self._solver is BLACK else res.white_winrate
-        return round(max(0.0, min(1.0, float(wr))), 2)
+        if correct:
+            score = max(score, float(fallback))
+        else:
+            score = min(score, max(0.0, float(self.threshold) - 0.01))
+        return round(max(0.0, min(1.0, score)), 2)
 
     def _hand_back(self) -> None:
         """对手停一手，把行棋权交还给做题者（自由落子时继续探索用）。"""
@@ -215,7 +226,27 @@ class QuizSession:
                              "x": int(x), "y": int(y), "winrate": None, "correct": True})
 
     # ------------------------------------------------------------------ 视图
+    def _display_view(self) -> Tuple[int, Tuple[int, int], List[List[int]]]:
+        """Build a padded 19x19 presentation board without touching game rules.
+
+        The logical problem keeps its original size and coordinates.  Cells
+        outside the centered problem rectangle are filled visually: 3 = muted
+        black filler stone, 4 = muted white filler stone.
+        """
+        size = self._rules.size
+        display_size = max(DISPLAY_BOARD_SIZE, size)
+        offset = (display_size - size) // 2
+        display = [
+            [3 + ((x + y) & 1) for x in range(display_size)]
+            for y in range(display_size)
+        ]
+        for y in range(size):
+            for x in range(size):
+                display[offset + y][offset + x] = int(self._rules.get(x, y))
+        return display_size, (offset, offset), display
+
     def to_dict(self) -> dict:
+        display_size, display_offset, display_board = self._display_view()
         return {
             "sid": self.sid,
             "id": self.problem["id"],
@@ -223,6 +254,9 @@ class QuizSession:
             "difficulty": self.problem["difficulty"],
             "size": self.problem["size"],
             "board": self._board_ints(),
+            "display_size": display_size,
+            "display_offset": list(display_offset),
+            "display_board": display_board,
             "to_play": self._rules.to_play.name,
             "solver": self._solver.name,
             "target": list(self._target) if self._target is not None else None,
@@ -238,7 +272,7 @@ class QuizSession:
             "last_winrate": self.last_winrate,
             "message": self.message,
             "history": list(self.history),
-            "winrate_source": ("KataGo 引擎"
+            "winrate_source": ("KataGo 引擎（参考解答校准）"
                                if getattr(self.evaluator, "name", "") == "katago"
                                else "参考解答模型"),
         }
@@ -289,6 +323,14 @@ class StudyManager:
                                   streak_needed=streak_needed or 0,
                                   evaluator=self._evaluator)
             self._sessions[session.sid] = session
+        # Changing board size is the slow part of a KataGo analysis.  Pay it
+        # while the user has just clicked "start", not on their first move.
+        prepare = getattr(self._evaluator, "prepare", None)
+        if callable(prepare):
+            try:
+                prepare(session._rules)
+            except Exception:
+                pass
         return session
 
     def get(self, sid: str) -> QuizSession:

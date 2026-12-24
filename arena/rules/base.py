@@ -26,6 +26,9 @@ class RuleSet:
         self.moves: List[Move] = []
         self.to_play: Color = Color.BLACK
         self.game_over: bool = False
+        # Static setup positions are restored with KataGo's set_position.
+        # They are not replayed move by move from move history.
+        self.is_static_position: bool = False
         self._verdict: Verdict = Verdict.ONGOING
         self.captures: Dict[Color, int] = {Color.BLACK: 0, Color.WHITE: 0}
         self.last_move: Optional[Move] = None

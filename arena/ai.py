@@ -119,6 +119,83 @@ class GtpClient:
         self.proc.stdin.write(cmd + "\n")
         self.proc.stdin.flush()
 
+    def _drain_pending(self) -> None:
+        """Discard output already queued before starting a new analysis."""
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                return
+
+    @staticmethod
+    def _info_visits(line: str) -> Optional[int]:
+        toks = line.replace("=", " ").split()
+        for i, tok in enumerate(toks):
+            if tok == "visits" and i + 1 < len(toks):
+                try:
+                    return int(float(toks[i + 1]))
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    def _drain_analysis_tail(self, timeout: float = 0.75) -> None:
+        """Consume trailing info/ack output up to the termination empty line."""
+        end = time.time() + timeout
+        while time.time() < end:
+            remaining = max(0.01, end - time.time())
+            ln = self._readline(min(0.05, remaining))
+            if ln is None:
+                continue
+            if not ln.strip():
+                return
+            if ln.startswith("?"):
+                return
+
+    def analyze(self, seconds: float = 0.65, min_visits: int = 12,
+                interval_ms: int = 10) -> List[str]:
+        """Run ``kata-analyze`` until enough visits are available.
+
+        Returns the collected ``info`` lines.  Analysis is always interrupted,
+        and its terminating empty line is consumed so a following ``command``
+        cannot mistake stale analysis output for a GTP response.
+        """
+        self._drain_pending()
+        lines: List[str] = []
+        started = False
+        active = False
+        try:
+            self.raw_send("kata-analyze interval %d maxmoves 1" % int(interval_ms))
+            started = True
+            end = time.time() + max(0.01, float(seconds))
+            while time.time() < end:
+                remaining = max(0.01, end - time.time())
+                ln = self._readline(min(0.05, remaining))
+                if ln is None:
+                    continue
+                if not ln.strip():
+                    continue
+                if ln.startswith("?"):
+                    raise RuntimeError("GTP analysis rejected: %s" % ln)
+                if ln.startswith("="):
+                    active = True
+                    continue
+                if not ln.startswith("info"):
+                    continue
+                active = True
+                lines.append(ln)
+                visits = self._info_visits(ln)
+                if visits is not None and visits >= max(1, int(min_visits)):
+                    break
+        finally:
+            if started:
+                try:
+                    self.raw_send("")
+                except Exception:
+                    pass
+                else:
+                    self._drain_analysis_tail(0.75 if active else 0.1)
+        return lines
+
     def collect(self, seconds: float) -> List[str]:
         """读取引擎的持续输出（如 ``kata-analyze`` 的 ``info`` 流）。
 
@@ -226,6 +303,8 @@ class KataGoEvaluator:
         self.available = False
         self.name = "katago"
         self.default_max_visits = 500
+        self._rules_key: Optional[str] = None
+        self._board_size: Optional[int] = None
         self._lock = threading.Lock()   # 串行化对引擎进程的访问（HTTP 多线程）
         if engine_path:
             cmd = [engine_path, "gtp"]
@@ -233,26 +312,86 @@ class KataGoEvaluator:
                 cmd += ["-config", config_path]
             if model_path:
                 cmd += ["-model", model_path]
+            # Winrates are consumed as side-to-move, and static tsumego setups
+            # must not be treated as handicap games (which adds a bonus).
+            cmd += [
+                "-override-config",
+                "reportAnalysisWinratesAs=SIDETOMOVE,"
+                "assumeMultipleStartingBlackMovesAreHandicap=false",
+            ]
             try:
                 self.client = GtpClient(cmd)
                 self.client.start()
+                # KataGo's first boardsize call performs lazy backend setup.
+                # Study problems are usually 5x5, so leave the engine warm on
+                # that size; study starts also call prepare() after size changes.
+                self.client.command("boardsize 5")
+                self.client.command("clear_board")
+                self._board_size = 5
                 self.available = True
             except Exception:
                 self.client = None
                 self.available = False
 
+    _QUIZ_RULES = (
+        '{"ko":"SIMPLE","scoring":"AREA","suicide":false,'
+        '"tax":"NONE","friendlyPassOk":true,"whiteHandicapBonus":"0"}'
+    )
+
     def _sync(self, rules: RuleSet) -> None:
         assert self.client
-        self.client.command(f"boardsize {rules.size}")
+        if self._board_size != rules.size:
+            self.client.command(f"boardsize {rules.size}")
+            self._board_size = rules.size
+        # A QuizSession and a normal Go room share this evaluator.  Switch the
+        # engine rules whenever the mode changes: quiz setups use explicit
+        # no-tax rules, while normal rooms follow Chinese area rules.
+        rules_key = "quiz" if rules.is_static_position else "chinese"
+        if self._rules_key != rules_key:
+            configured = self._QUIZ_RULES if rules.is_static_position else "chinese"
+            self.client.command("kata-set-rules " + configured)
+            self._rules_key = rules_key
         if rules.game_type is GameType.GO:
+            # Set komi after rules: kata-set-rules keeps the previously set komi.
             self.client.command(f"komi {rules.komi}")
         self.client.command("clear_board")
+        if rules.is_static_position:
+            stones = []
+            for y in range(rules.size):
+                for x in range(rules.size):
+                    color = rules.get(x, y)
+                    if color is Color.EMPTY:
+                        continue
+                    letter = "B" if color is BLACK else "W"
+                    stones.append(f"{letter} {coord_to_gtp(x, y, rules.size)}")
+            if stones:
+                self.client.command("set_position " + " ".join(stones))
+            if rules.to_play is WHITE:
+                # set_position defaults to black to move; a pass flips the turn.
+                self.client.command("play black pass")
+            return
         for mv in rules.moves:
             if mv.is_pass:
                 self.client.command(f"play {mv.color.name.lower()} pass")
             else:
                 self.client.command(
                     f"play {mv.color.name.lower()} {coord_to_gtp(mv.x, mv.y, rules.size)}")
+
+    def prepare(self, rules: RuleSet) -> bool:
+        """Synchronize a board before an interactive move is requested.
+
+        Changing KataGo's board size rebuilds its search graph and can take
+        about a second.  Study sessions call this when a problem starts so
+        that the one-time cost does not appear as a slow stone response.
+        """
+        if not self.available or not self.client:
+            return False
+        try:
+            with self._lock:
+                self._sync(rules)
+            return True
+        except Exception:
+            return False
 
     def choose(self, rules: RuleSet, color: Color,
                difficulty: Optional[str] = None):
@@ -296,16 +435,15 @@ class KataGoEvaluator:
         try:
             with self._lock:               # 同一引擎进程同一时刻只服务一个请求
                 self._sync(rules)
-                self.client.raw_send("kata-analyze interval 80 maxmoves 1")
-                lines = self.client.collect(1.2)
-                self.client.raw_send("")   # 中断分析
+                lines = self.client.analyze(seconds=0.65, min_visits=12)
             wr = self._parse_winrate(lines, rules.to_play)
             if wr is None:
                 return self.fallback.win_rate(rules)
             b = wr if rules.to_play is BLACK else 1 - wr
             return EvalResult(b, 1 - b, source="katago")
         except Exception:
-            self.available = False
+            # A single timed-out analysis must not disable the engine for the
+            # rest of the session; the next move gets a fresh attempt.
             return self.fallback.win_rate(rules)
 
     @staticmethod

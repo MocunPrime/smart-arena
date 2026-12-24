@@ -1,11 +1,14 @@
 """人机 18 档难度与 KataGo 难度落子测试。"""
+import io
 import os
 import sys
+import time
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from arena.ai import KataGoEvaluator  # noqa: E402
+from arena.ai import GtpClient, KataGoEvaluator  # noqa: E402
 from arena.ai_difficulty import (  # noqa: E402
     AI_DIFFICULTY_ORDER,
     AI_DIFFICULTY_PROFILES,
@@ -229,6 +232,120 @@ class KataGoDifficultyTest(unittest.TestCase):
         self.assertFalse(ev.available)
         self.assertIn("kata-set-param maxVisits 20", client.commands)
         self.assertEqual(client.commands[-1], "kata-set-param maxVisits 500")
+
+
+
+class _ScriptedAnalyzeGtp(GtpClient):
+    def __init__(self):
+        super().__init__([])
+        self.sent = []
+
+    def raw_send(self, cmd):
+        self.sent.append(cmd)
+        if cmd:
+            self._q.put("=")
+            self._q.put("info move D4 visits 5 winrate 0.40")
+            self._q.put("info move C3 visits 15 winrate 0.75")
+            self._q.put("info move Q16 visits 99 winrate 0.99")
+            self._q.put("")
+
+
+class _FlakyAnalyzeClient(FakeGtpClient):
+    def __init__(self):
+        super().__init__()
+        self.analyze_calls = 0
+
+    def analyze(self, seconds=0.65, min_visits=12, interval_ms=10):
+        self.analyze_calls += 1
+        self.commands.append("kata-analyze")
+        if self.analyze_calls == 1:
+            raise RuntimeError("simulated analysis timeout")
+        return ["info move D4 visits 20 winrate 0.75"]
+
+
+class KataGoAnalysisTest(unittest.TestCase):
+    def _evaluator(self, client):
+        ev = KataGoEvaluator()
+        ev.client = client
+        ev.available = True
+        return ev
+
+    def test_analyze_stops_on_visits_and_leaves_no_stale_response(self):
+        client = _ScriptedAnalyzeGtp()
+        started = time.time()
+        lines = client.analyze(seconds=5.0, min_visits=12)
+        self.assertLess(time.time() - started, 2.0)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[-1].startswith("info move C3"))
+        self.assertTrue(client.sent[0].startswith("kata-analyze interval 10"))
+        self.assertEqual(client.sent[-1], "")
+
+        client.proc = SimpleNamespace(stdin=io.StringIO())
+        client._q.put("= named")
+        client._q.put("")
+        self.assertEqual(client.command("name"), "named")
+
+    def test_static_sync_uses_set_position_and_handles_white_to_play(self):
+        client = FakeGtpClient()
+        ev = self._evaluator(client)
+        rules = create_rules(GameType.GO, 5, komi=0.0)
+        rules.is_static_position = True
+        rules.set(0, 0, BLACK)
+        rules.set(0, 1, WHITE)
+        rules.to_play = WHITE
+
+        ev._sync(rules)
+
+        self.assertIn("boardsize 5", client.commands)
+        self.assertIn("clear_board", client.commands)
+        self.assertIn("set_position B A5 W A4", client.commands)
+        self.assertEqual(client.commands.count("play black pass"), 1)
+        self.assertFalse(any(c.startswith("play white ") for c in client.commands))
+
+        client.commands.clear()
+        ev._sync(rules)
+        self.assertNotIn("boardsize 5", client.commands)
+
+    def test_sync_switches_rules_between_quiz_and_standard_go(self):
+        client = FakeGtpClient()
+        ev = self._evaluator(client)
+        quiz = create_rules(GameType.GO, 5, komi=0.0)
+        quiz.is_static_position = True
+        standard = create_rules(GameType.GO, 19)
+
+        ev._sync(quiz)
+        self.assertIn("kata-set-rules " + ev._QUIZ_RULES, client.commands)
+
+        client.commands.clear()
+        ev._sync(standard)
+        self.assertIn("kata-set-rules chinese", client.commands)
+
+        client.commands.clear()
+        ev._sync(quiz)
+        self.assertIn("kata-set-rules " + ev._QUIZ_RULES, client.commands)
+
+    def test_prepare_syncs_board_size_before_interactive_move(self):
+        client = FakeGtpClient()
+        ev = self._evaluator(client)
+        rules = create_rules(GameType.GO, 19)
+        self.assertTrue(ev.prepare(rules))
+        self.assertIn("boardsize 19", client.commands)
+        self.assertIn("clear_board", client.commands)
+
+    def test_winrate_error_keeps_engine_available_for_next_move(self):
+        client = _FlakyAnalyzeClient()
+        ev = self._evaluator(client)
+        rules = create_rules(GameType.GO, 5, komi=0.0)
+        rules.to_play = BLACK
+
+        first = ev.win_rate(rules)
+        self.assertEqual(first.source, "heuristic")
+        self.assertTrue(ev.available)
+
+        second = ev.win_rate(rules)
+        self.assertEqual(second.source, "katago")
+        self.assertAlmostEqual(second.black_winrate, 0.75, places=6)
+        self.assertEqual(client.analyze_calls, 2)
 
 
 if __name__ == "__main__":

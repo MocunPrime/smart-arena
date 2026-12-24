@@ -1,5 +1,5 @@
 // 死活题改卷页：选难度做题 + 逐手胜率 + 连续做对判定 + 记录
-const COL = 'ABCDEFGHJKLMNOPQRST';        // GTP 习惯：跳过 I
+const COL = 'ABCDEFGHJKLMNOPQRSTUVWXYZ';  // GTP 习惯：跳过 I，最多支持 25 路
 const canvas = document.getElementById('board');
 const ctx = canvas.getContext('2d');
 
@@ -53,8 +53,22 @@ function refreshEditLink(){
 }
 
 // ---------------------------------------------------------------- 棋盘
+function viewMeta(v){
+  const logical = Number(v.size) || 19;
+  const N = Math.max(19, Number(v.display_size) || logical);
+  const raw = Array.isArray(v.display_offset) ? v.display_offset : [];
+  const ox = Number.isFinite(Number(raw[0])) ? Number(raw[0]) : Math.floor((N - logical) / 2);
+  const oy = Number.isFinite(Number(raw[1])) ? Number(raw[1]) : Math.floor((N - logical) / 2);
+  return {N, logical, ox, oy};
+}
+
+function displayCoordStr(v, x, y){
+  const m = viewMeta(v);
+  return (COL[m.ox + x] || String(m.ox + x + 1)) + (m.N - (m.oy + y));
+}
+
 function drawBoard(v){
-  const N = v.size, W = canvas.width, pad = W * 0.1;
+  const M = viewMeta(v), N = M.N, W = canvas.width, pad = W * 0.1;
   const step = (W - pad * 2) / (N - 1);
   ctx.clearRect(0, 0, W, W);
   ctx.fillStyle = '#e8c892'; ctx.fillRect(0, 0, W, W);
@@ -77,36 +91,77 @@ function drawBoard(v){
   ctx.fillStyle = '#8a7444'; ctx.font = Math.max(10, step * 0.34) + 'px system-ui';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   for(let i = 0; i < N; i++){
-    ctx.fillText(COL[i], pad + i * step, pad * 0.5);
+    ctx.fillText(COL[i] || String(i + 1), pad + i * step, pad * 0.5);
     ctx.fillText(String(N - i), pad * 0.5, pad + i * step);
   }
-  // 目标（要被提掉的白棋）
+
+  // 原题所在的中央矩形；外围只用于 19 路展示
+  const activeX = pad + M.ox * step - step * 0.5;
+  const activeY = pad + M.oy * step - step * 0.5;
+  const activeW = (M.logical - 1) * step + step;
+  const padded = M.logical < N || M.ox !== 0 || M.oy !== 0;
+  if(padded){
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 250, 225, 0.11)';
+    ctx.fillRect(activeX, activeY, activeW, activeW);
+    ctx.restore();
+  }
+
+  // 目标（要被提掉的白棋），映射到展示棋盘坐标
   if(Array.isArray(v.target)){
-    const [tx, ty] = v.target;
+    const tx = M.ox + Number(v.target[0]), ty = M.oy + Number(v.target[1]);
     ctx.save();
     ctx.strokeStyle = '#d43b3b'; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
     ctx.beginPath(); ctx.arc(pad + tx * step, pad + ty * step, step * 0.62, 0, 7); ctx.stroke();
     ctx.restore();
   }
-  // 棋子
+
+  // 棋子：1/2 为原题棋子，3/4 为外围填充的黑/白棋子（灰化显示）
   const R = step * 0.46;
+  const db = Array.isArray(v.display_board) ? v.display_board : null;
   for(let y = 0; y < N; y++) for(let x = 0; x < N; x++){
-    const c = v.board[y][x]; if(!c) continue;
+    let c = 0;
+    if(db && Array.isArray(db[y])) c = Number(db[y][x]) || 0;
+    else {
+      const lx = x - M.ox, ly = y - M.oy;
+      if(lx >= 0 && ly >= 0 && lx < M.logical && ly < M.logical)
+        c = Number((v.board[ly] || [])[lx]) || 0;
+      else c = 3 + ((x + y) & 1);
+    }
+    if(!c) continue;
+    const isFiller = c === 3 || c === 4;
+    const isBlack = c === 1 || c === 3;
     const cx = pad + x * step, cy = pad + y * step;
+    ctx.save();
+    if(isFiller) ctx.globalAlpha = 0.48;
     const g = ctx.createRadialGradient(cx - R / 3, cy - R / 3, R / 6, cx, cy, R);
-    if(c === 1){ g.addColorStop(0, '#525866'); g.addColorStop(1, '#0b0d12'); }
+    if(isBlack){ g.addColorStop(0, '#525866'); g.addColorStop(1, '#0b0d12'); }
     else { g.addColorStop(0, '#ffffff'); g.addColorStop(1, '#cfd6e4'); }
     ctx.beginPath(); ctx.fillStyle = g; ctx.arc(cx, cy, R, 0, 7); ctx.fill();
     ctx.strokeStyle = 'rgba(0,0,0,.25)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.restore();
   }
-  // 最后一手
+
+  if(padded){
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 226, 135, 0.96)';
+    ctx.lineWidth = Math.max(2, step * 0.12);
+    ctx.setLineDash([]);
+    ctx.strokeRect(activeX, activeY, activeW, activeW);
+    ctx.restore();
+  }
+
+  // 最后一手（映射到中央原题区域）
   const lm = v.last_move;
   if(lm && lm.x !== null && lm.x !== undefined){
-    const cx = pad + lm.x * step, cy = pad + lm.y * step;
+    const lx = M.ox + Number(lm.x), ly = M.oy + Number(lm.y);
+    const cx = pad + lx * step, cy = pad + ly * step;
     ctx.beginPath(); ctx.strokeStyle = '#1a7f37'; ctx.lineWidth = 3.2;
     ctx.arc(cx, cy, R * 0.62, 0, 7); ctx.stroke();
+    const local = coordStr([lm.x, lm.y], v.size);
+    const shown = displayCoordStr(v, lm.x, lm.y);
     el('boardfoot').textContent = '第 ' + lm.move_no + ' 手：' + colorCn(lm.color) +
-      '方 ' + coordStr([lm.x, lm.y], N);
+      '方 ' + shown + (padded ? '（原题 ' + local + '）' : '');
   } else {
     el('boardfoot').textContent = '轮到' + colorCn(v.to_play) + '方落子';
   }
@@ -190,10 +245,16 @@ async function post(url, obj){
 
 function afterMove(d){
   if(!d) return;
-  if(d.error){ toast(d.error, 'bad'); return; }
+  if(d.error){
+    toast(d.error, 'bad');
+    if(current) render(current);
+    return;
+  }
   if(d.solved){ toast('做对了！', 'ok'); }
   render(d);
 }
+
+let movePending = false;
 
 el('start-btn').onclick = async () => {
   const id = el('f-problem').value;
@@ -208,15 +269,29 @@ el('start-btn').onclick = async () => {
 };
 
 canvas.addEventListener('click', async (ev) => {
-  if(!current || current.solved || current.finished) return;
+  if(!current || current.solved || current.finished || movePending) return;
   if(current.to_play !== current.solver){ toast('请等引擎应手后再落子', 'bad'); return; }
-  const N = current.size, W = canvas.width, pad = W * 0.1, step = (W - pad * 2) / (N - 1);
+  const M = viewMeta(current), W = canvas.width, pad = W * 0.1;
+  const step = (W - pad * 2) / (M.N - 1);
   const rect = canvas.getBoundingClientRect();
   const px = (ev.clientX - rect.left) / rect.width * W;
   const py = (ev.clientY - rect.top) / rect.height * W;
-  const x = Math.round((px - pad) / step), y = Math.round((py - pad) / step);
-  if(x < 0 || y < 0 || x >= N || y >= N) return;
-  afterMove(await post('/api/study/' + current.sid + '/move', {x, y}));
+  const gx = Math.round((px - pad) / step), gy = Math.round((py - pad) / step);
+  if(gx < 0 || gy < 0 || gx >= M.N || gy >= M.N) return;
+  const x = gx - M.ox, y = gy - M.oy;
+  if(x < 0 || y < 0 || x >= current.size || y >= current.size){
+    toast('外围棋子仅用于 ' + M.N + ' 路展示，请在中央原题区域内落子', 'bad');
+    return;
+  }
+  movePending = true;
+  canvas.style.cursor = 'wait';
+  hint('hint', '正在计算胜率，请稍候…', '');
+  try {
+    afterMove(await post('/api/study/' + current.sid + '/move', {x, y}));
+  } finally {
+    movePending = false;
+    canvas.style.cursor = '';
+  }
 });
 
 el('resetbtn').onclick = async () => {
